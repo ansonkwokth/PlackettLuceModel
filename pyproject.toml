@@ -1,3 +1,67 @@
+[project]
+name = "plackett-luce"
+version = "0.2.0"
+description = "PyTorch Plackett-Luce listwise ranking, top-k order probabilities, and temperature calibration"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [
+    { name = "Anson", email = "ansonwos@gmail.com" },
+]
+dependencies = [
+    "numpy>=1.26.0",
+    "torch>=2.2.0",
+]
+
+[project.optional-dependencies]
+dataframe = [
+    "pandas>=2.0.0",
+]
+
 [build-system]
-requires = ["setuptools", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/plackett_luce"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[dependency-groups]
+dev = [
+    "mypy>=1.11.0",
+    "pandas>=2.2.0",
+    "pandas-stubs>=2.2.0",
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.11"
+disallow_untyped_defs = true
+check_untyped_defs = true
+warn_return_any = true
+warn_unused_ignores = true
+no_implicit_optional = true
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+disallow_untyped_defs = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

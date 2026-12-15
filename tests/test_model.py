@@ -1,0 +1,123 @@
+"""Unit tests for PlackettLuceModel, scoring backbones, and EarlyStopper."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+from torch import Tensor, nn
+
+from plackett_luce.backbones import MLPScorer, SetContextScorer
+from plackett_luce.datasets import generate_synthetic_rankings
+from plackett_luce.model import PlackettLuceModel
+from plackett_luce.utils import EarlyStopper
+
+
+class _CustomBatchNormScorer(nn.Module):
+    """User-defined custom nn.Module using BatchNorm1d (requires 2D flattened input)."""
+
+    def __init__(self, input_dim: int) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(input_dim, 16),
+            nn.BatchNorm1d(16),
+            nn.ReLU(),
+            nn.Linear(16, 1),
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        out: Tensor = self.net(x)
+        return out
+
+
+def test_early_stopper_validation_and_modes() -> None:
+    with pytest.raises(ValueError, match="positive"):
+        EarlyStopper(patience=0)
+    with pytest.raises(ValueError, match="non-negative"):
+        EarlyStopper(patience=3, min_delta=-0.01)
+
+    stopper = EarlyStopper(patience=2, min_delta=0.05, mode="absolute")
+    assert stopper.early_stop(1.0) is False
+    assert stopper.early_stop(0.98) is False  # < 0.05 improvement -> counter = 1
+    assert stopper.early_stop(0.97) is True  # counter = 2 -> stop
+
+
+def test_fit_predict_variable_length_mlp_and_save_load(tmp_path: Path) -> None:
+    train_batch = generate_synthetic_rankings(
+        num_samples=160, num_items=(5, 11), num_features=6, seed=10
+    )
+    val_batch = generate_synthetic_rankings(
+        num_samples=40, num_items=(5, 11), num_features=6, seed=11
+    )
+
+    scorer = MLPScorer(input_dim=6, hidden_dims=(32, 16), dropout=0.0)
+    model = PlackettLuceModel(
+        score_model=scorer,
+        early_stopper=EarlyStopper(patience=15, min_delta=1e-4),
+    )
+
+    history = model.fit(
+        train_batch,
+        val_data=val_batch,
+        lr=1e-2,
+        epochs=60,
+        batch_size=32,
+        top_k=4,
+        seed=42,
+    )
+    assert len(history.train_losses) >= 1
+    assert len(history.val_losses) == len(history.train_losses)
+    assert history.train_losses[-1] < history.train_losses[0]
+
+    # Predictions must exclude padded items for every variable-length list
+    preds = model.predict(val_batch)
+    valid_counts = val_batch.item_mask.sum(dim=1).tolist()
+    for row_pred, expected_len in zip(preds, valid_counts, strict=True):
+        assert len(row_pred) == expected_len
+        assert set(row_pred) == set(range(expected_len))
+
+    top3_preds = model.predict(val_batch, top_k=3)
+    assert all(len(p) == 3 for p in top3_preds)
+
+    win_p = model.predict_win_probs(val_batch)
+    assert torch.allclose(win_p.sum(dim=1), torch.ones(40), atol=1e-5)
+
+    # Save and reload into a fresh model instance
+    ckpt_path = tmp_path / "pl_model.pt"
+    model.save(ckpt_path)
+
+    reloaded = PlackettLuceModel(
+        score_model=MLPScorer(input_dim=6, hidden_dims=(32, 16), dropout=0.0)
+    ).load(ckpt_path)
+
+    scores_orig = model.predict_scores(val_batch)
+    scores_reloaded = reloaded.predict_scores(val_batch)
+    valid = val_batch.item_mask
+    assert torch.allclose(scores_orig[valid], scores_reloaded[valid], atol=1e-6)
+
+
+def test_custom_nn_module_and_set_context_scorer() -> None:
+    batch = generate_synthetic_rankings(num_samples=48, num_items=(4, 8), num_features=5, seed=21)
+
+    # 1. Default LinearScorer via input_dim
+    linear_model = PlackettLuceModel(input_dim=5)
+    h_lin = linear_model.fit(batch, epochs=25, lr=2e-2)
+    assert h_lin.train_losses[-1] < h_lin.train_losses[0]
+
+    # 2. Custom user nn.Module with BatchNorm1d
+    custom_model = PlackettLuceModel(score_model=_CustomBatchNormScorer(input_dim=5))
+    h_cust = custom_model.fit(batch, epochs=20, batch_size=16, lr=1e-2, seed=1)
+    assert h_cust.train_losses[-1] < h_cust.train_losses[0]
+
+    # 3. Permutation-equivariant SetContextScorer (accepts item_mask)
+    context_model = PlackettLuceModel(
+        score_model=SetContextScorer(
+            input_dim=5, d_model=16, num_heads=4, num_layers=1, dropout=0.0
+        )
+    )
+    h_ctx = context_model.fit(batch, epochs=20, lr=1e-2)
+    assert h_ctx.train_losses[-1] < h_ctx.train_losses[0]
+    p_ord = context_model.predict_ordered_prob(batch, [0, 1])
+    assert p_ord.shape == (48,)
+    assert torch.all((p_ord >= 0.0) & (p_ord <= 1.0))

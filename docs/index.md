@@ -1,24 +1,9 @@
-# Plackett-Luce Model
+# `plackett-luce` Documentation
 
-A Python package for implementing and using the Plackett-Luce model for ranking.
+See the repository [README](../README.md) for installation instructions, mathematical formulation, and examples covering:
 
-## Features
-- Fit the Plackett-Luce model to rankings data
-- Predict ranking probabilities
-- Generate synthetic datasets
-
-## Example **`examples.ipynb`**
-Example script showing how to use the package.
-
-```python
-from plackett_luce import datasets as ds
-from plackett_luce.model import PlackettLuceModel
-from plackett_luce.utils import EarlyStopper
-
-# Generate synthetic data
-X_train, rankings_train = ds.generate_data(1000, 15)
-
-# Initialize and fit the model
-model = PlackettLuceModel(score_model=custom_nn)
-model.fit(X_train, rankings_train)
-
+- **`plackett_luce.functional`**: `plackett_luce_nll`, `win_probs`, `ordered_subset_prob`, `unordered_subset_prob`, `subset_in_top_k_prob`, `marginal_rank_probs`, `sample_rankings`.
+- **`plackett_luce.model`**: `PlackettLuceModel` and `TrainingHistory`.
+- **`plackett_luce.backbones`**: `LinearScorer`, `MLPScorer`, `SetContextScorer`.
+- **`plackett_luce.calibration`**: `TemperatureScaler`.
+- **`plackett_luce.data`**: `RankedBatch`, `pad_ranking_groups`, `ranks_to_permutation`, `from_dataframe`.
