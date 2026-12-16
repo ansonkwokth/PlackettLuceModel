@@ -16,6 +16,9 @@ dependencies = [
 dataframe = [
     "pandas>=2.0.0",
 ]
+diagnostics = [
+    "matplotlib>=3.8.0",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -34,6 +37,7 @@ torch = { index = "pytorch-cpu" }
 
 [dependency-groups]
 dev = [
+    "matplotlib>=3.8.0",
     "mypy>=1.11.0",
     "pandas>=2.2.0",
     "pandas-stubs>=2.2.0",

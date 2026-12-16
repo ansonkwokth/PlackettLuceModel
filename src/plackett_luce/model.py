@@ -132,24 +132,54 @@ class PlackettLuceModel(nn.Module):
                     f"Listwise score_model must output shape ({batch_size}, {max_items}) "
                     f"or ({batch_size}, {max_items}, 1), got {tuple(raw_scores.shape)}"
                 )
-        else:
-            x_flat = X.reshape(batch_size * max_items, input_dim)
-            raw_flat: Tensor = self.score_model(x_flat)
-            if raw_flat.shape == (batch_size * max_items, 1) or raw_flat.shape == (
-                batch_size * max_items,
-            ):
-                scores = raw_flat.reshape(batch_size, max_items)
+            if item_mask is not None:
+                mask_bool = normalize_item_mask(scores, item_mask)
+                scores = scores.masked_fill(~mask_bool, -torch.inf)
+            return scores
+
+        if item_mask is not None:
+            mask_bool = item_mask.to(device=X.device, dtype=torch.bool)
+            if mask_bool.shape != (batch_size, max_items):
+                raise ValueError(
+                    f"item_mask shape {tuple(mask_bool.shape)} "
+                    f"must match scores shape {(batch_size, max_items)}"
+                )
+            num_valid = int(mask_bool.sum().item())
+            if num_valid == 0:
+                return torch.full(
+                    (batch_size, max_items), -torch.inf, dtype=X.dtype, device=X.device
+                )
+            # Only pass valid items through item-wise scorers so padded zeros never
+            # corrupt stateful layers like BatchNorm1d or waste compute.
+            valid_x = X[mask_bool]
+            raw_valid: Tensor = self.score_model(valid_x)
+            if raw_valid.shape == (num_valid, 1) or raw_valid.shape == (num_valid,):
+                flat_valid = raw_valid.reshape(num_valid)
             else:
                 raise ValueError(
                     "Item-wise score_model must produce 1 scalar per item "
-                    f"(expected ({batch_size * max_items}, 1) or ({batch_size * max_items},), "
-                    f"got {tuple(raw_flat.shape)})."
+                    f"(expected ({num_valid}, 1) or ({num_valid},), "
+                    f"got {tuple(raw_valid.shape)})."
                 )
+            scores = torch.full(
+                (batch_size, max_items),
+                -torch.inf,
+                dtype=flat_valid.dtype,
+                device=flat_valid.device,
+            )
+            return scores.masked_scatter(mask_bool, flat_valid)
 
-        if item_mask is not None:
-            mask_bool = normalize_item_mask(scores, item_mask)
-            scores = scores.masked_fill(~mask_bool, -torch.inf)
-        return scores
+        x_flat = X.reshape(batch_size * max_items, input_dim)
+        raw_flat: Tensor = self.score_model(x_flat)
+        if raw_flat.shape == (batch_size * max_items, 1) or raw_flat.shape == (
+            batch_size * max_items,
+        ):
+            return raw_flat.reshape(batch_size, max_items)
+        raise ValueError(
+            "Item-wise score_model must produce 1 scalar per item "
+            f"(expected ({batch_size * max_items}, 1) or ({batch_size * max_items},), "
+            f"got {tuple(raw_flat.shape)})."
+        )
 
     def compute_loss(
         self,
@@ -223,6 +253,8 @@ class PlackettLuceModel(nn.Module):
 
         optimizer = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=weight_decay)
         n_samples = x_train.shape[0]
+        if n_samples == 0:
+            raise ValueError("Training data must contain at least one sample.")
         eff_batch_size = min(batch_size, n_samples) if batch_size is not None else n_samples
 
         rng: torch.Generator | None = None

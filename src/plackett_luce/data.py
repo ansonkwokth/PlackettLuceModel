@@ -205,7 +205,9 @@ def from_dataframe(
                     ranks_to_permutation(raw_targets, higher_is_better=higher_is_better)
                 )
             else:
-                rankings_list.append(raw_targets.astype(np.int64))
+                float_targets = np.asarray(raw_targets, dtype=np.float64)
+                clean_targets = np.where(np.isfinite(float_targets), float_targets, -1.0)
+                rankings_list.append(clean_targets.astype(np.int64))
 
     return pad_ranking_groups(
         features_list=features_list,

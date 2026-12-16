@@ -121,3 +121,24 @@ def test_custom_nn_module_and_set_context_scorer() -> None:
     p_ord = context_model.predict_ordered_prob(batch, [0, 1])
     assert p_ord.shape == (48,)
     assert torch.all((p_ord >= 0.0) & (p_ord <= 1.0))
+
+
+def test_itemwise_batchnorm_scorer_is_invariant_to_padding() -> None:
+    torch.manual_seed(0)
+    model_a = PlackettLuceModel(score_model=_CustomBatchNormScorer(input_dim=4))
+    model_b = PlackettLuceModel(score_model=_CustomBatchNormScorer(input_dim=4))
+    model_b.load_state_dict(model_a.state_dict())
+
+    model_a.train()
+    model_b.train()
+
+    x_unpadded = torch.randn(3, 4, 4)
+    m_unpadded = torch.ones(3, 4, dtype=torch.bool)
+    x_padded = torch.cat([x_unpadded, torch.zeros(3, 8, 4)], dim=1)
+    m_padded = torch.cat([m_unpadded, torch.zeros(3, 8, dtype=torch.bool)], dim=1)
+
+    scores_a = model_a(x_unpadded, item_mask=m_unpadded)
+    scores_b = model_b(x_padded, item_mask=m_padded)
+
+    assert torch.allclose(scores_a, scores_b[:, :4], atol=1e-6)
+    assert torch.all(torch.isneginf(scores_b[:, 4:]))

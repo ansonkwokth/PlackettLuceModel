@@ -6,11 +6,81 @@ A standalone, typed PyTorch library for **listwise learning-to-rank**, **top-$k$
 
 ## Mathematical Formulation
 
-Given $n$ candidate items in a list with real-valued log-utilities (scores) $s = (s_1, \dots, s_n)$, the Plackett-Luce probability of observing an ordered top-$k$ ranking prefix $\pi = (\pi_1, \dots, \pi_k)$ ($1 \le k \le n$) is:
+### 1. Likelihood & Partial (Top-$k$) Rankings
+
+Given a list of candidate items $V$ with real-valued log-utilities (scores) $s = (s_1, \dots, s_n)$, the Plackett-Luce model defines a sequential sampling-without-replacement process. At each stage $r = 1, \dots, k$ ($1 \le k \le |V|$), the next ranked item $\pi_r$ is drawn from the remaining candidate pool $R_r = V \setminus \{\pi_1, \dots, \pi_{r-1}\}$ with softmax probability proportional to $\exp(s_j)$:
 
 $$P(\pi_1, \dots, \pi_k \mid s) = \prod_{r=1}^{k} \frac{\exp(s_{\pi_r})}{\sum_{j \in V \setminus \{\pi_1, \dots, \pi_{r-1}\}} \exp(s_j)}$$
 
-where $V$ is the set of valid candidate items in that list. Note that unranked items in $V$ still enter the choice-set denominator at every stage $r$.
+The corresponding (optionally position-weighted) negative log-likelihood minimized during training is:
+
+$$\mathcal{L}(s, \pi) = \sum_{r=1}^{k} w_r \left( \log \sum_{j \in R_r} \exp(s_j) - s_{\pi_r} \right)$$
+
+with default weights $w_r = 1$.
+
+> **Important (Partial Rankings vs. Padding):**
+> - **Unranked valid items** (items in $V$ that did not finish in the observed top $k$) **remain in the denominator** $R_r$ at every stage $r$. This is exact marginalization over all completions of the tail ranking.
+> - **Padded dummy slots** (`item_mask == False`) are excluded from $V$ and never enter any denominator or gradient.
+
+### 2. Identifiability (Shift Invariance vs. Scale)
+
+- **Shift-invariant:** Adding any list-level constant $c$ to all scores ($s_j \mapsto s_j + c$) cancels out in every softmax ratio. For this reason, built-in scorers (`LinearScorer`, `MLPScorer`, `SetContextScorer`) default to `bias=False` on their final projection layer.
+- **Scale-identifiable:** Multiplying scores by a positive constant ($s_j \mapsto s_j / \tau$) changes the sharpness/entropy of the ranking distribution. As $\tau \to 0^+$, the distribution concentrates on the deterministic argmax ordering; as $\tau \to \infty$, it approaches the uniform distribution over permutations.
+
+### 3. Exact & Gumbel-Max Probability Queries
+
+- **1st-place (win) probability (`win_probs`):**
+  $$P(\pi_1 = i \mid s) = \frac{\exp(s_i)}{\sum_{j \in V} \exp(s_j)} \cdot \mathbb{1}[i \in V]$$
+- **Ordered top-$k$ prefix (`ordered_subset_prob`):** Computes $P(\pi_1 = i_1, \dots, \pi_k = i_k \mid s)$ directly in log-space, normalizing against all remaining items in $V$ at every stage.
+- **Unordered top-$k$ set (`unordered_subset_prob`):** Computes the exact probability that a set $S$ of size $k$ ($1 \le k \le 6$) occupies the top $k$ ranks in *any* order by summing over all $k!$ permutations:
+  $$P(\{\pi_1, \dots, \pi_k\} = S \mid s) = \sum_{\sigma \in \operatorname{Perm}(S)} P(\pi_1 = \sigma_1, \dots, \pi_k = \sigma_k \mid s)$$
+- **Gumbel-Max Monte Carlo (`sample_rankings`, `subset_in_top_k_prob`, `marginal_rank_probs`):** By the Thurstone-Gumbel (Yellott) equivalence, perturbing scores with i.i.d. standard Gumbel noise $G_i = -\log(-\log U_i)$, $U_i \sim \operatorname{Uniform}(0, 1)$, and sorting $s_i + G_i$ in descending order produces exact draws from $P(\pi \mid s)$ in vectorized $O(n \log n)$ time.
+  - `subset_in_top_k_prob` uses exact enumeration when $|S| = k \le 6$ and Gumbel-Max Monte Carlo otherwise. If a list has fewer than $k$ valid items ($|V| < k$) and $S \subseteq V$, every item in $S$ is guaranteed to finish within the top $k$ (probability `1.0`).
+  - `marginal_rank_probs` computes rank 1 analytically via `win_probs` and ranks $2 \dots K$ via Gumbel-Max sampling.
+
+### 4. Convex Post-Hoc Temperature Calibration (`TemperatureScaler`)
+
+Given fixed scores $s$ from *any* external ranker (LightGBM, XGBoost, Elo, neural network), calibrating $s \mapsto s / \tau = \beta s$ minimizes:
+
+$$f(\beta) = \mathcal{L}(\beta s, \pi), \quad \beta = \frac{1}{\tau} \in \left[\frac{1}{\tau_{\max}}, \frac{1}{\tau_{\min}}\right]$$
+
+Because $\log \sum_{j \in R_r} \exp(\beta s_j)$ is convex in $\beta$ and $-\beta s_{\pi_r}$ is linear in $\beta$, $f(\beta)$ is **globally convex** in $\beta$. `TemperatureScaler.fit` solves $f'(\beta) = 0$ via safeguarded secant/bisection in $\log \beta$, guaranteeing the global optimum on $[\tau_{\min}, \tau_{\max}]$ without flat-clamp gradient traps.
+
+---
+
+## Data & Masking Conventions
+
+| Tensor / Field | Shape | Dtype | Meaning |
+|---|---|---|---|
+| `features` (`X`) | `(B, M, D)` | `float32` | Padded item feature matrices (`B` lists, max `M` items, `D` features). |
+| `rankings` | `(B, K)` | `int64` | 0-based item indices ordered from 1st place onward. Trailing `-1` entries denote padded or unranked positions (non-trailing `-1` entries raise `ValueError`). |
+| `item_mask` | `(B, M)` | `bool` | `True` for valid candidate items in $V$, `False` for padded slots. Non-contiguous masks are supported. |
+
+- **`from_dataframe` target modes:**
+  - `target_mode="item_rank"` (default): `rank_col` stores each row's ordinal rank (`1` = 1st place when `higher_is_better=False`) or relevance score (`higher_is_better=True`). `NaN` / non-finite values mark unranked items (kept in `item_mask`, omitted from `rankings`). Ties are broken deterministically by input row order.
+  - `target_mode="permutation"`: `rank_col` already contains 0-based item indices in rank order (`NaN` or negative values become `-1`).
+
+---
+
+## Choosing a Scoring Backbone
+
+| Scorer | Input Signature | Best For |
+|---|---|---|
+| `LinearScorer(input_dim)` | `(N, D) -> (N, 1)` | Fast, interpretable baseline; convex MLE in parameters. |
+| `MLPScorer(input_dim, hidden_dims, ...)` | `(N, D) -> (N, 1)` | Nonlinear feature interactions per item (with optional `LayerNorm` & dropout). |
+| `SetContextScorer(input_dim, d_model, ...)` | `(B, M, D), item_mask -> (B, M)` | Permutation-equivariant self-attention across items when an item's strength depends on the competing field. |
+| Custom `nn.Module` | `(N, D) -> (N, 1)` or `(B, M, D), item_mask -> (B, M)` | Any custom PyTorch architecture. Item-wise models only receive unmasked valid items (`X[item_mask]`), so stateful layers like `BatchNorm1d` are invariant to padding. |
+
+---
+
+## Public API Summary
+
+- **Stateless functions (`plackett_luce.functional`):** `plackett_luce_nll`, `win_probs`, `ordered_subset_prob`, `unordered_subset_prob`, `subset_in_top_k_prob`, `marginal_rank_probs`, `sample_rankings`, `normalize_item_mask`.
+- **Estimator (`plackett_luce.model`):** `PlackettLuceModel` (`fit`, `predict`, `predict_scores`, `predict_win_probs`, `predict_ordered_prob`, `predict_unordered_prob`, `predict_subset_in_top_k_prob`, `predict_marginal_rank_probs`, `save`, `load`) and `TrainingHistory`.
+- **Backbones (`plackett_luce.backbones`):** `LinearScorer`, `MLPScorer`, `SetContextScorer`.
+- **Calibration (`plackett_luce.calibration`):** `TemperatureScaler` (`fit`, `transform`, `state_dict`, `load_state_dict`).
+- **Data & Synthetic Benchmarks (`plackett_luce.data`, `plackett_luce.datasets`):** `RankedBatch`, `from_dataframe`, `pad_ranking_groups`, `ranks_to_permutation`, `generate_synthetic_rankings`.
+- **Utilities (`plackett_luce.utils`):** `EarlyStopper`.
 
 ---
 
@@ -161,7 +231,7 @@ PlackettLuceModel/
 │   ├── __init__.py       # Public package exports
 │   ├── py.typed          # PEP 561 type-checking marker
 │   ├── functional.py     # Stateless NLL loss, exact & Gumbel-MC probabilities
-│   ├── calibration.py    # Post-hoc L-BFGS TemperatureScaler
+│   ├── calibration.py    # Post-hoc convex TemperatureScaler
 │   ├── backbones.py      # LinearScorer, MLPScorer, SetContextScorer
 │   ├── model.py          # PlackettLuceModel training, inference & persistence
 │   ├── data.py           # RankedBatch, variable-length padding & DataFrame helpers
@@ -169,8 +239,20 @@ PlackettLuceModel/
 │   └── utils.py          # EarlyStopper
 ├── examples/
 │   └── quickstart.py
+├── scripts/
+│   └── diagnose_pl_calibration.py
 └── tests/
 ```
+
+## Diagnostics
+
+Run the synthetic nonlinear benchmark and calibration diagnostic script to generate a 2x3 visual report (`pl_diagnostics.png`):
+
+```bash
+uv run python scripts/diagnose_pl_calibration.py
+```
+
+![Plackett-Luce Calibration Diagnostics](pl_diagnostics.png)
 
 ## Development Checks
 

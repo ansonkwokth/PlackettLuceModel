@@ -46,3 +46,23 @@ def test_temperature_scaler_handles_minus_inf_padded_scores() -> None:
     calibrated = scaler.transform(masked_logits)
     assert torch.all(torch.isneginf(calibrated[~mask]))
     assert torch.all(torch.isfinite(calibrated[mask]))
+
+
+def test_temperature_scaler_boundary_and_extreme_scales() -> None:
+    gen = torch.Generator().manual_seed(7)
+    true_logits = torch.randn((300, 6), generator=gen, dtype=torch.float64)
+    rankings = sample_rankings(true_logits, n_samples=1, generator=gen).squeeze(1)
+
+    # Very small optimal temperature (underconfident scores)
+    underconfident = true_logits * 0.05
+    scaler_small = TemperatureScaler(min_temperature=1e-3, max_temperature=1e3).fit(
+        underconfident, rankings
+    )
+    assert 0.03 < scaler_small.temperature_ < 0.08
+
+    # Anti-correlated scores: optimal beta -> 0+, so temperature hits max_temperature
+    anticorrelated = -true_logits
+    scaler_max = TemperatureScaler(min_temperature=1e-3, max_temperature=50.0).fit(
+        anticorrelated, rankings
+    )
+    assert scaler_max.temperature_ == 50.0

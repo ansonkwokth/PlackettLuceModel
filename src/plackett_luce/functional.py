@@ -108,11 +108,18 @@ def plackett_luce_nll(
             raise ValueError("position_weights must be non-negative")
 
     available = mask.clone()
+    clean_scores = torch.where(mask, scores, torch.zeros_like(scores))
+    seen_inactive = torch.zeros(batch_size, dtype=torch.bool, device=scores.device)
     sample_nll = torch.zeros(batch_size, dtype=scores.dtype, device=scores.device)
 
     for stage in range(effective_stages):
         step_idx = rankings_long[:, stage]
         active = step_idx >= 0
+        if bool((seen_inactive & active).any()):
+            raise ValueError(
+                f"Ranking has a non-negative index after a padded (< 0) entry at stage {stage}."
+            )
+        seen_inactive = seen_inactive | (~active)
         if not bool(active.any()):
             continue
 
@@ -127,17 +134,20 @@ def plackett_luce_nll(
                 f"Ranking at stage {stage} references a masked-out or duplicate item index."
             )
 
-        # Keep inactive rows finite inside logsumexp so autograd never sees -inf - (-inf).
-        effective_available = available | (~active).unsqueeze(1)
-        masked_scores = scores.masked_fill(~effective_available, -torch.inf)
+        # Zero out inactive rows before logsumexp/gather so -inf in masked slots
+        # (including non-contiguous masks or all-masked rows) never produces NaN.
+        active_col = active.unsqueeze(1)
+        stage_scores = torch.where(active_col, clean_scores, torch.zeros_like(clean_scores))
+        effective_available = available | (~active_col)
+        masked_scores = stage_scores.masked_fill(~effective_available, -torch.inf)
         log_denom = torch.logsumexp(masked_scores, dim=1)
-        chosen_score = scores.gather(1, safe_idx.unsqueeze(1)).squeeze(1)
+        chosen_score = stage_scores.gather(1, safe_idx.unsqueeze(1)).squeeze(1)
 
         step_nll = (log_denom - chosen_score) * active.to(scores.dtype)
         sample_nll = sample_nll + stage_weights[stage] * step_nll
 
         used_now = torch.zeros_like(available).scatter(
-            1, safe_idx.unsqueeze(1), active.unsqueeze(1)
+            1, safe_idx.unsqueeze(1), active_col
         )
         available = available & ~used_now
 
@@ -154,8 +164,9 @@ def win_probs(scores: Tensor, item_mask: Tensor | None = None) -> Tensor:
     """Compute exact 1st-place probabilities under the Plackett-Luce model."""
     scores_2d, mask_2d, squeeze_batch = _prepare_scores_2d(scores, item_mask)
     has_valid = mask_2d.any(dim=1, keepdim=True)
+    clean_scores = torch.where(mask_2d, scores_2d, torch.zeros_like(scores_2d))
     safe_mask = mask_2d | (~has_valid)
-    masked_scores = scores_2d.masked_fill(~safe_mask, -torch.inf)
+    masked_scores = clean_scores.masked_fill(~safe_mask, -torch.inf)
     probs = torch.softmax(masked_scores, dim=1) * mask_2d.to(scores_2d.dtype)
     return probs.squeeze(0) if squeeze_batch else probs
 
@@ -198,8 +209,12 @@ def ordered_subset_prob(
     if k == 0:
         ones = torch.ones(batch_size, dtype=scores_2d.dtype, device=scores_2d.device)
         return ones.squeeze(0) if squeeze_batch else ones
+    if max_items == 0:
+        zeros = torch.zeros(batch_size, dtype=scores_2d.dtype, device=scores_2d.device)
+        return zeros.squeeze(0) if squeeze_batch else zeros
 
     available = mask_2d.clone()
+    clean_scores = torch.where(mask_2d, scores_2d, torch.zeros_like(scores_2d))
     valid_row = torch.ones(batch_size, dtype=torch.bool, device=scores_2d.device)
     log_prob = torch.zeros(batch_size, dtype=scores_2d.dtype, device=scores_2d.device)
 
@@ -210,20 +225,18 @@ def ordered_subset_prob(
         is_avail = in_bounds & available.gather(1, safe_idx.unsqueeze(1)).squeeze(1)
         valid_row = valid_row & is_avail
 
-        effective_available = available | (~valid_row).unsqueeze(1)
-        masked_scores = scores_2d.masked_fill(~effective_available, -torch.inf)
+        valid_col = valid_row.unsqueeze(1)
+        stage_scores = torch.where(valid_col, clean_scores, torch.zeros_like(clean_scores))
+        effective_available = available | (~valid_col)
+        masked_scores = stage_scores.masked_fill(~effective_available, -torch.inf)
         log_denom = torch.logsumexp(masked_scores, dim=1)
-        chosen_score = scores_2d.gather(1, safe_idx.unsqueeze(1)).squeeze(1)
+        chosen_score = stage_scores.gather(1, safe_idx.unsqueeze(1)).squeeze(1)
 
-        step_log_prob = torch.where(
-            valid_row,
-            chosen_score - log_denom,
-            torch.zeros_like(log_denom),
-        )
+        step_log_prob = (chosen_score - log_denom) * valid_row.to(scores_2d.dtype)
         log_prob = log_prob + step_log_prob
 
         used_now = torch.zeros_like(available).scatter(
-            1, safe_idx.unsqueeze(1), valid_row.unsqueeze(1)
+            1, safe_idx.unsqueeze(1), valid_col
         )
         available = available & ~used_now
 
@@ -364,7 +377,14 @@ def subset_in_top_k_prob(
         probs = unordered_subset_prob(scores_2d, subset_2d, item_mask=mask_2d)
         return probs.squeeze(0) if squeeze_batch else probs
 
+    if max_items == 0:
+        zeros = torch.zeros(batch_size, dtype=scores_2d.dtype, device=scores_2d.device)
+        return zeros.squeeze(0) if squeeze_batch else zeros
+
     # Validate bounds, mask membership, and uniqueness per row.
+    # Note: if a row has fewer than top_k valid items (n_valid < top_k) and all m <= n_valid
+    # items in `subset` are distinct valid items, every item in `subset` is guaranteed to
+    # place within the top n_valid <= top_k ranks (probability 1.0).
     in_bounds = ((subset_2d >= 0) & (subset_2d < max_items)).all(dim=1)
     safe_subset = subset_2d.clamp(min=0, max=max(max_items - 1, 0))
     in_mask = mask_2d.gather(1, safe_subset).all(dim=1)
@@ -374,8 +394,7 @@ def subset_in_top_k_prob(
         if m > 1
         else torch.ones(batch_size, dtype=torch.bool, device=scores_2d.device)
     )
-    has_enough_valid = mask_2d.sum(dim=1) >= top_k
-    valid_row = in_bounds & in_mask & no_dups & has_enough_valid
+    valid_row = in_bounds & in_mask & no_dups
 
     k_eff = min(top_k, max_items)
     draws = sample_rankings(

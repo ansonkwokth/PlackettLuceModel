@@ -146,3 +146,65 @@ def test_sample_rankings_marks_overflow_slots_with_minus_one() -> None:
     assert torch.all(draws[:, :, :2] >= 0)
     assert torch.all(draws[:, :, :2] < 2)
     assert torch.all(draws[:, :, 2] == -1)
+
+
+def test_non_contiguous_mask_with_minus_inf_scores_has_clean_loss_and_grads() -> None:
+    raw = torch.tensor(
+        [[-5.0, 1.0, 2.0], [0.5, 0.2, 0.1]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    mask = torch.tensor([[False, True, True], [True, True, True]])
+    # Simulate PlackettLuceModel.forward() setting masked items to -inf
+    scores = raw.masked_fill(~mask, -torch.inf)
+    rankings = torch.tensor([[1, 2, -1], [0, 1, 2]], dtype=torch.long)
+
+    loss = plackett_luce_nll(scores, rankings, item_mask=mask)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert raw.grad is not None
+    assert torch.all(torch.isfinite(raw.grad))
+    assert float(raw.grad[0, 0].item()) == 0.0
+
+
+def test_plackett_luce_nll_rejects_non_trailing_padding() -> None:
+    scores = torch.zeros((1, 3))
+    with pytest.raises(ValueError, match="after a padded"):
+        plackett_luce_nll(scores, torch.tensor([[0, -1, 1]]))
+
+
+def test_win_probs_and_ordered_prob_handle_all_masked_rows_with_minus_inf() -> None:
+    scores = torch.tensor(
+        [[-torch.inf, -torch.inf], [1.0, 0.0]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    mask = torch.tensor([[False, False], [True, True]])
+
+    wp = win_probs(scores, item_mask=mask)
+    assert torch.all(torch.isfinite(wp))
+    assert torch.all(wp[0] == 0.0)
+    assert math.isclose(float(wp[1].sum().item()), 1.0, rel_tol=1e-12)
+
+    op = ordered_subset_prob(scores, [0, 1], item_mask=mask)
+    assert torch.all(torch.isfinite(op))
+    assert float(op[0].item()) == 0.0
+    op.sum().backward()
+    assert scores.grad is not None
+    assert torch.all(torch.isfinite(scores.grad))
+
+
+def test_subset_in_top_k_prob_when_valid_count_below_top_k() -> None:
+    # Only 3 valid items {0, 1, 2}; any valid subset of size <= 3 is certain to be in top-4.
+    scores = torch.tensor([[1.0, 0.5, -0.2, -99.0, -99.0]], dtype=torch.float64)
+    mask = torch.tensor([[True, True, True, False, False]])
+    gen = torch.Generator().manual_seed(0)
+
+    p = subset_in_top_k_prob(scores, [0, 2], top_k=4, n_samples=1000, item_mask=mask, generator=gen)
+    assert math.isclose(float(p.item()), 1.0, rel_tol=1e-12)
+
+    # Masked-out item still gets 0.0
+    p_invalid = subset_in_top_k_prob(
+        scores, [0, 3], top_k=4, n_samples=1000, item_mask=mask, generator=gen
+    )
+    assert float(p_invalid.item()) == 0.0
