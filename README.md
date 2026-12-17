@@ -159,7 +159,7 @@ history = model.fit(
     train_batch,
     val_data=val_batch,
     lr=1e-2,
-    weight_decay=1e-4,
+    weight_decay=1e-4,  # Or use explicit l1_lambda / l2_lambda (avoid combining with weight_decay)
     epochs=200,
     batch_size=64,
     top_k=4,
@@ -238,7 +238,8 @@ PlackettLuceModel/
 │   ├── datasets.py       # Synthetic ranking benchmark generator
 │   └── utils.py          # EarlyStopper
 ├── examples/
-│   └── quickstart.py
+│   ├── quickstart.py
+│   └── regularization_tuning.py
 ├── scripts/
 │   └── diagnose_pl_calibration.py
 └── tests/
@@ -253,6 +254,12 @@ uv run python scripts/diagnose_pl_calibration.py
 ```
 
 ![Plackett-Luce Calibration Diagnostics](pl_diagnostics.png)
+
+To tune explicit L1/L2/Elastic-Net penalties (`l1_lambda`, `l2_lambda`, `regularize_bias`) on correlated features and plot the coefficient paths vs. `alpha` (`regularization_path.png`):
+
+```bash
+uv run python examples/regularization_tuning.py
+```
 
 ## Development Checks
 

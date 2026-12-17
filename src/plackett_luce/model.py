@@ -27,6 +27,23 @@ from plackett_luce.utils import EarlyStopper
 
 ValidationData = RankedBatch | tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor | None]
 
+_NORM_MODULE_TYPES: tuple[type[nn.Module], ...] = (
+    nn.BatchNorm1d,
+    nn.BatchNorm2d,
+    nn.BatchNorm3d,
+    nn.SyncBatchNorm,
+    nn.InstanceNorm1d,
+    nn.InstanceNorm2d,
+    nn.InstanceNorm3d,
+    nn.LayerNorm,
+    nn.GroupNorm,
+)
+
+
+def _validate_reg_lambda(name: str, value: float) -> None:
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"{name} must be finite and non-negative, got {value}")
+
 
 @dataclass(frozen=True)
 class TrainingHistory:
@@ -181,6 +198,72 @@ class PlackettLuceModel(nn.Module):
             f"got {tuple(raw_flat.shape)})."
         )
 
+    def _regularized_parameters(self, *, regularize_bias: bool) -> list[nn.Parameter]:
+        """Return trainable parameters subject to explicit L1/L2 penalties."""
+        if regularize_bias:
+            return [p for p in self.parameters() if p.requires_grad]
+
+        excluded_ids: set[int] = set()
+        for module in self.modules():
+            if isinstance(module, _NORM_MODULE_TYPES):
+                for param in module.parameters(recurse=False):
+                    excluded_ids.add(id(param))
+            else:
+                for name, param in module.named_parameters(recurse=False):
+                    if name == "bias" or name.endswith("_bias") or name.startswith("bias_"):
+                        excluded_ids.add(id(param))
+
+        return [p for p in self.parameters() if p.requires_grad and id(p) not in excluded_ids]
+
+    def regularization_penalty(
+        self,
+        *,
+        l1_lambda: float = 0.0,
+        l2_lambda: float = 0.0,
+        regularize_bias: bool = False,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> Tensor:
+        """Compute ``l1_lambda * sum(|w|) + 0.5 * l2_lambda * sum(w^2)``.
+
+        Only parameters with ``requires_grad=True`` are included. When
+        ``regularize_bias`` is ``False``, bias terms and affine parameters of
+        normalization layers are excluded.
+        """
+        _validate_reg_lambda("l1_lambda", l1_lambda)
+        _validate_reg_lambda("l2_lambda", l2_lambda)
+
+        ref = next(self.parameters(), None)
+        target_device = (
+            torch.device(device)
+            if device is not None
+            else (ref.device if ref is not None else torch.device("cpu"))
+        )
+        target_dtype = (
+            dtype
+            if dtype is not None
+            else (ref.dtype if ref is not None and ref.is_floating_point() else torch.float32)
+        )
+        penalty = torch.zeros((), device=target_device, dtype=target_dtype)
+        if l1_lambda == 0.0 and l2_lambda == 0.0:
+            return penalty
+
+        params = self._regularized_parameters(regularize_bias=regularize_bias)
+        if not params:
+            return penalty
+
+        if l1_lambda > 0.0:
+            l1_term = torch.zeros_like(penalty)
+            for param in params:
+                l1_term = l1_term + param.abs().sum()
+            penalty = penalty + l1_lambda * l1_term
+        if l2_lambda > 0.0:
+            l2_term = torch.zeros_like(penalty)
+            for param in params:
+                l2_term = l2_term + param.pow(2).sum()
+            penalty = penalty + 0.5 * l2_lambda * l2_term
+        return penalty
+
     def compute_loss(
         self,
         X: Tensor,
@@ -188,16 +271,31 @@ class PlackettLuceModel(nn.Module):
         item_mask: Tensor | None = None,
         top_k: int | None = None,
         position_weights: Tensor | Sequence[float] | None = None,
+        *,
+        l1_lambda: float = 0.0,
+        l2_lambda: float = 0.0,
+        regularize_bias: bool = False,
     ) -> Tensor:
-        """Forward pass + masked Plackett-Luce negative log-likelihood."""
+        """Forward pass + masked Plackett-Luce NLL (plus optional L1/L2 penalty)."""
+        _validate_reg_lambda("l1_lambda", l1_lambda)
+        _validate_reg_lambda("l2_lambda", l2_lambda)
         scores = self.forward(X, item_mask=item_mask)
-        return plackett_luce_nll(
+        nll = plackett_luce_nll(
             scores=scores,
             rankings=rankings,
             item_mask=item_mask,
             top_k=top_k,
             position_weights=position_weights,
             reduction="mean",
+        )
+        if l1_lambda == 0.0 and l2_lambda == 0.0:
+            return nll
+        return nll + self.regularization_penalty(
+            l1_lambda=l1_lambda,
+            l2_lambda=l2_lambda,
+            regularize_bias=regularize_bias,
+            device=nll.device,
+            dtype=nll.dtype,
         )
 
     def fit(
@@ -209,6 +307,9 @@ class PlackettLuceModel(nn.Module):
         val_data: ValidationData | None = None,
         lr: float = 1e-2,
         weight_decay: float = 0.0,
+        l1_lambda: float = 0.0,
+        l2_lambda: float = 0.0,
+        regularize_bias: bool = False,
         epochs: int = 200,
         batch_size: int | None = None,
         top_k: int | None = None,
@@ -220,13 +321,25 @@ class PlackettLuceModel(nn.Module):
         seed: int | None = None,
         verbose: bool = False,
     ) -> TrainingHistory:
-        """Fit model parameters via Plackett-Luce maximum likelihood (AdamW)."""
+        """Fit model parameters via Plackett-Luce maximum likelihood (AdamW).
+
+        Optional explicit penalties ``l1_lambda * sum(|w|) + 0.5 * l2_lambda * sum(w^2)``
+        are added to the mean batch NLL during training. Note that ``weight_decay``
+        is AdamW's decoupled weight decay, so combining ``weight_decay > 0`` with
+        ``l2_lambda > 0`` penalizes weights twice.
+
+        ``TrainingHistory.train_losses`` records the total (regularized) training
+        loss, while ``TrainingHistory.val_losses`` and validation-based early
+        stopping always evaluate unpenalized NLL.
+        """
         if epochs <= 0:
             raise ValueError(f"epochs must be positive, got {epochs}")
         if lr <= 0.0:
             raise ValueError(f"lr must be positive, got {lr}")
         if batch_size is not None and batch_size <= 0:
             raise ValueError(f"batch_size must be positive when provided, got {batch_size}")
+        _validate_reg_lambda("l1_lambda", l1_lambda)
+        _validate_reg_lambda("l2_lambda", l2_lambda)
 
         x_train, r_train, m_train = _unpack_inputs(X, rankings, item_mask)
         target_device = (
@@ -262,6 +375,8 @@ class PlackettLuceModel(nn.Module):
             rng = torch.Generator(device="cpu")
             rng.manual_seed(seed)
 
+        has_penalty = l1_lambda > 0.0 or l2_lambda > 0.0
+        train_label = "train_loss" if has_penalty else "train_nll"
         train_losses: list[float] = []
         val_losses: list[float] = []
         best_loss = math.inf
@@ -290,6 +405,9 @@ class PlackettLuceModel(nn.Module):
                     item_mask=mb,
                     top_k=top_k,
                     position_weights=position_weights,
+                    l1_lambda=l1_lambda,
+                    l2_lambda=l2_lambda,
+                    regularize_bias=regularize_bias,
                 )
                 loss.backward()
                 if grad_clip_norm is not None:
@@ -326,11 +444,11 @@ class PlackettLuceModel(nn.Module):
             if verbose and (epoch + 1) % 10 == 0:
                 if val_tensors is not None:
                     print(
-                        f"Epoch {epoch + 1}/{epochs} - train_nll: {mean_train_loss:.4f} "
+                        f"Epoch {epoch + 1}/{epochs} - {train_label}: {mean_train_loss:.4f} "
                         f"- val_nll: {monitor_loss:.4f}"
                     )
                 else:
-                    print(f"Epoch {epoch + 1}/{epochs} - train_nll: {mean_train_loss:.4f}")
+                    print(f"Epoch {epoch + 1}/{epochs} - {train_label}: {mean_train_loss:.4f}")
 
             if stopper is not None and stopper.early_stop(monitor_loss):
                 stopped_early = True
